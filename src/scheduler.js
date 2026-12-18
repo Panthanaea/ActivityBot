@@ -55,7 +55,10 @@ async function sweepGuild(guild) {
       continue;
     }
 
-    const activity = ensureActivityRow(guild.id, member.id, member.joinedTimestamp ?? Date.now());
+    // Members we have no record for (they were here before the bot, or joined while it was offline)
+    // start their clock now. Falling back to their join date would wrongly tag long-time members
+    // as inactive on the very first sweep, since we can't see what they did before we arrived.
+    const activity = ensureActivityRow(guild.id, member.id, Date.now());
     const hasRole = member.roles.cache.has(inactiveRole.id);
 
     if (activity.last_active_at < cutoff) {
