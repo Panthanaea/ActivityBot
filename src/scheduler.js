@@ -2,6 +2,7 @@ const cron = require('node-cron');
 const {
   getGuildConfig,
   getAllEnabledGuildConfigs,
+  getAllNoRolePruneGuildConfigs,
   getExcludedRoles,
   getActivity,
   ensureActivityRow,
@@ -10,12 +11,13 @@ const {
   getAllInactiveMarked,
   deleteActivity,
 } = require('./database');
-const { buildInactiveDm, buildFarewellMessage } = require('./utils/messages');
+const { buildInactiveDm, buildFarewellMessage, buildNoRoleKickDm } = require('./utils/messages');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PRUNE_AFTER_DAYS = Number(process.env.PRUNE_AFTER_DAYS) || 90;
 const SWEEP_CRON = process.env.SWEEP_CRON || '0 3 * * *';
 const PRUNE_CRON = process.env.PRUNE_CRON || '0 4 1 * *';
+const NOROLES_CRON = process.env.NOROLES_CRON || '30 3 * * *';
 
 /**
  * Run the inactivity sweep for a single guild: tags newly-inactive members
@@ -105,6 +107,12 @@ async function pruneGuild(guild) {
       continue;
     }
 
+    if (!member.kickable) {
+      console.warn(`[prune] Cannot kick ${member.id} (${member.user.tag}) in ${guild.id} - check the bot's Kick Members permission/role position.`);
+      result.failed += 1;
+      continue;
+    }
+
     const farewellText = buildFarewellMessage({
       template: config.farewell_message,
       username: member.user.username,
@@ -157,6 +165,73 @@ async function runPruneForAllGuilds(client) {
   }
 }
 
+/**
+ * Members who have been in the server at least `days` days and hold no roles
+ * at all (everyone implicitly has @everyone, which doesn't count). Bots and the
+ * server owner are never candidates.
+ */
+async function getRolelessPruneCandidates(guild, days) {
+  const cutoff = Date.now() - days * DAY_MS;
+  const members = await guild.members.fetch();
+
+  return [...members.values()].filter((member) => {
+    if (member.user.bot) return false;
+    if (member.id === guild.ownerId) return false;
+    if (!member.joinedTimestamp) return false;
+    if (member.joinedTimestamp > cutoff) return false;
+    return member.roles.cache.filter((role) => role.id !== guild.id).size === 0;
+  });
+}
+
+/**
+ * Kick everyone returned by getRolelessPruneCandidates, DMing them first.
+ */
+async function pruneRolelessGuild(guild) {
+  const config = getGuildConfig(guild.id);
+  const result = { kicked: 0, failed: 0 };
+  const candidates = await getRolelessPruneCandidates(guild, config.noroles_days);
+
+  for (const member of candidates) {
+    // Check first so we never DM "you've been removed" to someone we can't actually kick
+    // (e.g. the bot lacks Kick Members), which would repeat every day.
+    if (!member.kickable) {
+      console.warn(`[noroles] Cannot kick ${member.id} (${member.user.tag}) in ${guild.id} - check the bot's Kick Members permission/role position.`);
+      result.failed += 1;
+      continue;
+    }
+
+    await member
+      .send(buildNoRoleKickDm({ username: member.user.username, guildName: guild.name, days: config.noroles_days }))
+      .catch((err) => {
+        console.warn(`[noroles] Could not DM ${member.id} (${member.user.tag}) in ${guild.id} - DMs likely closed: ${err.message}`);
+      });
+
+    try {
+      await member.kick(`ActivityBot: no role acquired within ${config.noroles_days} days of joining`);
+      deleteActivity(guild.id, member.id);
+      result.kicked += 1;
+    } catch (err) {
+      console.error(`[noroles] Failed to kick ${member.id} in ${guild.id}:`, err);
+      result.failed += 1;
+    }
+  }
+
+  return result;
+}
+
+async function runNoRolePruneForAllGuilds(client) {
+  for (const config of getAllNoRolePruneGuildConfigs()) {
+    const guild = await client.guilds.fetch(config.guild_id).catch(() => null);
+    if (!guild) continue;
+    try {
+      const result = await pruneRolelessGuild(guild);
+      console.log(`[noroles] Guild ${guild.id} (${guild.name}): kicked=${result.kicked} failed=${result.failed}`);
+    } catch (err) {
+      console.error(`[noroles] Error pruning guild ${guild.id}:`, err);
+    }
+  }
+}
+
 function startScheduler(client) {
   cron.schedule(SWEEP_CRON, () => {
     console.log('[scheduler] Running daily inactivity sweep...');
@@ -168,7 +243,22 @@ function startScheduler(client) {
     runPruneForAllGuilds(client);
   });
 
+  cron.schedule(NOROLES_CRON, () => {
+    console.log('[scheduler] Running no-role member prune...');
+    runNoRolePruneForAllGuilds(client);
+  });
+
+  console.log(`[scheduler] No-role prune cron: "${NOROLES_CRON}"`);
   console.log(`[scheduler] Sweep cron: "${SWEEP_CRON}" | Prune cron: "${PRUNE_CRON}" (kick after ${PRUNE_AFTER_DAYS}d)`);
 }
 
-module.exports = { startScheduler, sweepGuild, pruneGuild, runSweepForAllGuilds, runPruneForAllGuilds };
+module.exports = {
+  startScheduler,
+  sweepGuild,
+  pruneGuild,
+  runSweepForAllGuilds,
+  runPruneForAllGuilds,
+  getRolelessPruneCandidates,
+  pruneRolelessGuild,
+  runNoRolePruneForAllGuilds,
+};

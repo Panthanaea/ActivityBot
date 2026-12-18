@@ -14,7 +14,9 @@ db.exec(`
     threshold_days  INTEGER NOT NULL DEFAULT 30,
     inactive_role_id TEXT,
     enabled         INTEGER NOT NULL DEFAULT 0,
-    farewell_message TEXT
+    farewell_message TEXT,
+    noroles_enabled INTEGER NOT NULL DEFAULT 0,
+    noroles_days    INTEGER NOT NULL DEFAULT 30
   );
 
   CREATE TABLE IF NOT EXISTS excluded_roles (
@@ -37,6 +39,13 @@ const guildConfigColumns = db.prepare('PRAGMA table_info(guild_config)').all().m
 if (!guildConfigColumns.includes('farewell_message')) {
   db.exec('ALTER TABLE guild_config ADD COLUMN farewell_message TEXT');
 }
+// Migration for the auto-kick-members-with-no-roles feature.
+if (!guildConfigColumns.includes('noroles_enabled')) {
+  db.exec('ALTER TABLE guild_config ADD COLUMN noroles_enabled INTEGER NOT NULL DEFAULT 0');
+}
+if (!guildConfigColumns.includes('noroles_days')) {
+  db.exec('ALTER TABLE guild_config ADD COLUMN noroles_days INTEGER NOT NULL DEFAULT 30');
+}
 
 // ---------- guild_config ----------
 
@@ -49,6 +58,8 @@ function getGuildConfig(guildId) {
     inactive_role_id: null,
     enabled: 0,
     farewell_message: null,
+    noroles_enabled: 0,
+    noroles_days: 30,
   };
   db.prepare(
     'INSERT INTO guild_config (guild_id, threshold_days, inactive_role_id, enabled, farewell_message) VALUES (?, ?, ?, ?, ?)'
@@ -63,26 +74,39 @@ function getGuildConfig(guildId) {
 }
 
 function setGuildConfig(guildId, options) {
-  getGuildConfig(guildId); // ensure row exists
-  const current = getGuildConfig(guildId);
-  const { thresholdDays, inactiveRoleId, enabled, farewellMessage } = options;
+  const current = getGuildConfig(guildId); // also ensures the row exists
 
-  db.prepare(
-    'UPDATE guild_config SET threshold_days = ?, inactive_role_id = ?, enabled = ?, farewell_message = ? WHERE guild_id = ?'
-  ).run(
-    thresholdDays ?? current.threshold_days,
-    inactiveRoleId !== undefined ? inactiveRoleId : current.inactive_role_id,
-    enabled !== undefined ? (enabled ? 1 : 0) : current.enabled,
+  const next = {
+    guild_id: guildId,
+    threshold_days: options.thresholdDays ?? current.threshold_days,
+    inactive_role_id: options.inactiveRoleId !== undefined ? options.inactiveRoleId : current.inactive_role_id,
+    enabled: options.enabled !== undefined ? (options.enabled ? 1 : 0) : current.enabled,
     // 'farewellMessage' in options lets a caller explicitly pass null to clear it,
     // distinct from simply not mentioning the field at all.
-    'farewellMessage' in options ? farewellMessage : current.farewell_message,
-    guildId
-  );
+    farewell_message: 'farewellMessage' in options ? options.farewellMessage : current.farewell_message,
+    noroles_enabled: options.norolesEnabled !== undefined ? (options.norolesEnabled ? 1 : 0) : current.noroles_enabled,
+    noroles_days: options.norolesDays ?? current.noroles_days,
+  };
+
+  db.prepare(
+    `UPDATE guild_config SET
+       threshold_days = @threshold_days,
+       inactive_role_id = @inactive_role_id,
+       enabled = @enabled,
+       farewell_message = @farewell_message,
+       noroles_enabled = @noroles_enabled,
+       noroles_days = @noroles_days
+     WHERE guild_id = @guild_id`
+  ).run(next);
   return getGuildConfig(guildId);
 }
 
 function getAllEnabledGuildConfigs() {
   return db.prepare('SELECT * FROM guild_config WHERE enabled = 1').all();
+}
+
+function getAllNoRolePruneGuildConfigs() {
+  return db.prepare('SELECT * FROM guild_config WHERE noroles_enabled = 1').all();
 }
 
 // ---------- excluded_roles ----------
@@ -159,6 +183,7 @@ module.exports = {
   getGuildConfig,
   setGuildConfig,
   getAllEnabledGuildConfigs,
+  getAllNoRolePruneGuildConfigs,
   addExcludedRole,
   removeExcludedRole,
   getExcludedRoles,
