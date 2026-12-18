@@ -43,4 +43,20 @@ function buildFarewellMessage({ template, username, guildName }) {
   return fillTemplate(source, { username, guildName });
 }
 
-module.exports = { buildInactiveDm, formatDaysPhrase, buildFarewellMessage, DEFAULT_FAREWELL_MESSAGE };
+/**
+ * DM sent to a member right before they're kicked for never picking up a role.
+ */
+function buildNoRoleKickDm({ username, guildName, days }) {
+  return (
+    `Hello @${username}! You've been removed from ${guildName} because you didn't pick up a role ` +
+    `within ${formatDaysPhrase(days)} of joining. You're welcome to rejoin whenever you like.`
+  );
+}
+
+module.exports = {
+  buildInactiveDm,
+  formatDaysPhrase,
+  buildFarewellMessage,
+  buildNoRoleKickDm,
+  DEFAULT_FAREWELL_MESSAGE,
+};
