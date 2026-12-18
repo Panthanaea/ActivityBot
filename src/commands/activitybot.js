@@ -15,7 +15,7 @@ const {
   deleteActivity,
 } = require('../database');
 const { isAdmin } = require('../utils/permissions');
-const { sweepGuild } = require('../scheduler');
+const { sweepGuild, getRolelessPruneCandidates } = require('../scheduler');
 const { buildFarewellMessage, DEFAULT_FAREWELL_MESSAGE } = require('../utils/messages');
 
 const MAX_THRESHOLD_DAYS = 365;
@@ -91,6 +91,37 @@ module.exports = {
           sub.setName('clear').setDescription('Remove the custom farewell DM and revert to the default')
         )
         .addSubcommand((sub) => sub.setName('show').setDescription('Preview the current farewell DM'))
+    )
+    .addSubcommandGroup((group) =>
+      group
+        .setName('noroles')
+        .setDescription('Auto-kick members who never pick up a role')
+        .addSubcommand((sub) =>
+          sub
+            .setName('enable')
+            .setDescription('Turn on auto-kicking of members who still have no role')
+            .addBooleanOption((opt) =>
+              opt
+                .setName('confirm')
+                .setDescription('Required if members already qualify to be kicked (check preview first!)')
+                .setRequired(false)
+            )
+        )
+        .addSubcommand((sub) => sub.setName('disable').setDescription('Turn off auto-kicking of members with no role'))
+        .addSubcommand((sub) =>
+          sub
+            .setName('days')
+            .setDescription('Days after joining a member has to pick up a role (default 30)')
+            .addIntegerOption((opt) =>
+              opt
+                .setName('days')
+                .setDescription(`Number of days (1-${MAX_THRESHOLD_DAYS})`)
+                .setRequired(true)
+                .setMinValue(1)
+                .setMaxValue(MAX_THRESHOLD_DAYS)
+            )
+        )
+        .addSubcommand((sub) => sub.setName('preview').setDescription('See who would be kicked right now (kicks nobody)'))
     ),
 
   async execute(interaction) {
@@ -131,6 +162,9 @@ module.exports = {
     }
     if (group === 'farewell') {
       return handleFarewell(interaction, guild, sub);
+    }
+    if (group === 'noroles') {
+      return handleNoRoles(interaction, guild, sub);
     }
 
     switch (sub) {
@@ -228,6 +262,12 @@ async function handleStatus(interaction, guild) {
       { name: 'Excluded roles', value: roleMentions },
       { name: 'Prune policy', value: 'Members holding the inactive role for 90+ days are kicked on the 1st of each month.' },
       {
+        name: 'Auto-kick (no roles)',
+        value: config.noroles_enabled
+          ? `On \u2014 members with no role are kicked ${config.noroles_days} day(s) after joining`
+          : `Off (would apply ${config.noroles_days} day(s) after joining)`,
+      },
+      {
         name: 'Farewell DM',
         value: config.farewell_message ? 'Custom message set (see `/activitybot farewell show`)' : 'Using default message',
       }
@@ -317,6 +357,63 @@ async function handleFarewell(interaction, guild, sub) {
         `:\n> ${preview}`,
       ephemeral: true,
     });
+  }
+}
+
+async function handleNoRoles(interaction, guild, sub) {
+  const config = getGuildConfig(guild.id);
+
+  if (sub === 'days') {
+    const days = interaction.options.getInteger('days');
+    setGuildConfig(guild.id, { norolesDays: days });
+    return interaction.reply({
+      content:
+        `Members will now have **${days} day(s)** after joining to pick up a role. ` +
+        `Auto-kick is currently **${config.noroles_enabled ? 'on' : 'off'}**.`,
+      ephemeral: true,
+    });
+  }
+
+  if (sub === 'disable') {
+    setGuildConfig(guild.id, { norolesEnabled: false });
+    return interaction.reply({ content: 'Auto-kick for members with no role is now **off**.', ephemeral: true });
+  }
+
+  // enable + preview both need the (potentially slow) member list
+  await interaction.deferReply({ ephemeral: true });
+  const candidates = await getRolelessPruneCandidates(guild, config.noroles_days);
+
+  if (sub === 'preview') {
+    if (candidates.length === 0) {
+      return interaction.editReply(
+        `Nobody currently qualifies: no members without a role have been here more than ${config.noroles_days} day(s).`
+      );
+    }
+    const SHOW = 15;
+    const names = candidates.slice(0, SHOW).map((m) => m.user.username).join(', ');
+    const more = candidates.length > SHOW ? ` \u2026and ${candidates.length - SHOW} more` : '';
+    return interaction.editReply(
+      `**${candidates.length}** member(s) have no role and joined more than ${config.noroles_days} day(s) ago ` +
+        `(${config.noroles_enabled ? 'they will be kicked at the next daily run' : 'auto-kick is off, so nothing will happen'}):\n` +
+        `${names}${more}`
+    );
+  }
+
+  if (sub === 'enable') {
+    const confirm = interaction.options.getBoolean('confirm') ?? false;
+    if (candidates.length > 0 && !confirm) {
+      return interaction.editReply(
+        `Not enabled yet: **${candidates.length}** current member(s) have no role and joined more than ` +
+          `${config.noroles_days} day(s) ago, so they would be kicked at the next daily run (03:30 UTC by default). ` +
+          'Run `/activitybot noroles preview` to see who, then re-run `/activitybot noroles enable confirm:True` if you\u2019re sure.'
+      );
+    }
+    setGuildConfig(guild.id, { norolesEnabled: true });
+    return interaction.editReply(
+      `Auto-kick is now **on**. Members who still have no role ${config.noroles_days} day(s) after joining ` +
+        `will be DMed and kicked by the daily run.` +
+        (candidates.length > 0 ? ` That includes the ${candidates.length} member(s) who already qualify.` : '')
+    );
   }
 }
 
